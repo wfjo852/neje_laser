@@ -72,4 +72,13 @@ class Store(context: Context) {
     var lastPower: Int
         get() = p.getInt("last_power", 100)
         set(v) { p.edit().putInt("last_power", v).apply() }
+
+    var repeatCount: Int
+        get() = p.getInt("repeat_count", 1)
+        set(v) { p.edit().putInt("repeat_count", v).apply() }
+
+    /** 예상 각인 시간 보정 계수 (실제 시간 / 계산 시간) */
+    var timeFactor: Float
+        get() = p.getFloat("time_factor", 1f)
+        set(v) { p.edit().putFloat("time_factor", v).apply() }
 }

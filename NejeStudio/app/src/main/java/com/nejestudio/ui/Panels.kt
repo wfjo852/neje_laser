@@ -1,9 +1,13 @@
 package com.nejestudio.ui
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -46,10 +50,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.nejestudio.ble.MachineState
 import com.nejestudio.ble.NejeBle
@@ -180,6 +186,77 @@ fun LabeledSlider(
     }
 }
 
+/** 슬라이더 + 정수 직접 입력칸. 입력값은 완료/포커스 해제 시 범위로 잘라 반영 */
+@Composable
+fun IntSliderInput(
+    label: String,
+    value: Int,
+    range: IntRange,
+    unit: String,
+    enabled: Boolean = true,
+    onChange: (Int) -> Unit,
+) {
+    var text by remember { mutableStateOf(value.toString()) }
+    var focused by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    LaunchedEffect(value) { if (!focused) text = value.toString() }
+    fun commit() {
+        val v = text.trim().toIntOrNull()?.coerceIn(range)
+        if (v != null && v != value) onChange(v)
+        text = (v ?: value).toString()
+    }
+    val colors = MaterialTheme.colorScheme
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.weight(1f))
+            BasicTextField(
+                value = text,
+                onValueChange = { s -> text = s.filter { it.isDigit() }.take(4) },
+                enabled = enabled,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End,
+                    color = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f),
+                ),
+                cursorBrush = SolidColor(colors.primary),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { commit(); focus.clearFocus() }),
+                modifier = Modifier
+                    .width(56.dp)
+                    .border(1.dp, if (focused) colors.primary else colors.outline, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .onFocusChanged {
+                        if (focused && !it.isFocused) commit()
+                        focused = it.isFocused
+                    },
+            )
+            Text(" $unit", style = MaterialTheme.typography.bodyMedium)
+        }
+        Slider(
+            value = value.toFloat(), onValueChange = { onChange(it.roundToInt()) },
+            valueRange = range.first.toFloat()..range.last.toFloat(), enabled = enabled,
+            modifier = Modifier.heightIn(max = 36.dp),
+        )
+    }
+}
+
+@Composable
+private fun StepButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick, enabled = enabled,
+        contentPadding = PaddingValues(0.dp),
+        modifier = Modifier.size(32.dp),
+    ) { Text(text) }
+}
+
+/** 초 → "1시간 5분", "4분 30초", "45초" */
+private fun formatDuration(sec: Int): String = when {
+    sec >= 3600 -> "${sec / 3600}시간 ${sec % 3600 / 60}분"
+    sec >= 60 -> "${sec / 60}분 ${sec % 60}초"
+    else -> "${sec}초"
+}
+
 @Composable
 fun JobPanel(
     connected: Boolean,
@@ -196,9 +273,12 @@ fun JobPanel(
     onPower: (Int) -> Unit,
     onApplyPreset: (Preset) -> Unit,
     onSavePreset: () -> Unit,
-    hasItems: Boolean,
-    originLabel: String,
-    onAlignOrigin: () -> Unit,
+    repeatCount: Int,
+    /** 반복 각인 진행 (현재 회차, 전체). 반복 중이 아니면 null */
+    passInfo: Pair<Int, Int>?,
+    /** 1회 예상 시간(초). 각인할 내용이 없으면 null */
+    estimatePassSec: Int?,
+    onRepeatCount: (Int) -> Unit,
     onFraming: () -> Unit,
     onStartPause: () -> Unit,
     onStop: () -> Unit,
@@ -219,8 +299,8 @@ fun JobPanel(
             }
             AssistChip(onClick = onSavePreset, label = { Text("+ 현재 값 저장") })
         }
-        LabeledSlider("각인 시간", carvingTime.toFloat(), 0f..100f, "$carvingTime ms") { onCarvingTime(it.roundToInt()) }
-        LabeledSlider("레이저 파워", power.toFloat(), 1f..100f, "$power %", enabled = supportsPwm) { onPower(it.roundToInt()) }
+        IntSliderInput("각인 시간", carvingTime, 0..100, "ms", onChange = onCarvingTime)
+        IntSliderInput("레이저 파워", power, 1..100, "%", enabled = supportsPwm, onChange = onPower)
 
         val sending = upload as? NejeBle.Upload.Sending
         when {
@@ -234,22 +314,43 @@ fun JobPanel(
             }
             status.state == MachineState.CARVING || status.state == MachineState.PAUSED -> {
                 val t = status.elapsedSec
-                Text("진행 %d%% · %02d:%02d".format(status.progress, t / 60, t % 60), style = MaterialTheme.typography.labelMedium)
+                val passText = passInfo?.let { "${it.first}/${it.second}회 · " } ?: ""
+                Text("${passText}진행 %d%% · %02d:%02d".format(status.progress, t / 60, t % 60), style = MaterialTheme.typography.labelMedium)
                 LinearProgressIndicator(progress = { status.progress / 100f }, Modifier.fillMaxWidth())
+            }
+            passInfo != null -> {
+                Text("${passInfo.first}/${passInfo.second}회 · 다음 회차 준비 중…", style = MaterialTheme.typography.labelMedium)
+                LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         }
 
         val idle = status.state != MachineState.CARVING && status.state != MachineState.PAUSED
-        OutlinedButton(
-            onClick = onAlignOrigin,
-            enabled = hasItems && idle && !busy,
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("전체를 영점($originLabel)에 맞추기") }
+        // 반복 각인의 회차 사이(기기는 대기 상태)에도 반복 작업은 진행 중이다
+        val repeating = passInfo != null
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("반복", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(8.dp))
+            val canEdit = !repeating && !busy
+            StepButton("−", enabled = canEdit && repeatCount > 1) { onRepeatCount(repeatCount - 1) }
+            Text("$repeatCount 회", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center, modifier = Modifier.width(44.dp))
+            StepButton("+", enabled = canEdit) { onRepeatCount(repeatCount + 1) }
+            Spacer(Modifier.weight(1f))
+            Text(
+                when {
+                    estimatePassSec == null -> "예상 시간 -"
+                    repeatCount > 1 -> "예상 약 ${formatDuration(estimatePassSec * repeatCount)} (회당 ${formatDuration(estimatePassSec)})"
+                    else -> "예상 약 ${formatDuration(estimatePassSec)}"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(onClick = onFraming, enabled = connected && idle && !busy, modifier = Modifier.weight(1f)) {
+            OutlinedButton(onClick = onFraming, enabled = connected && idle && !busy && !repeating, modifier = Modifier.weight(1f)) {
                 Text(if (framing) "위치 확인 끄기" else "위치 확인")
             }
-            Button(onClick = onStartPause, enabled = connected && !busy, modifier = Modifier.weight(1.2f)) {
+            Button(onClick = onStartPause, enabled = connected && !busy && !(repeating && idle), modifier = Modifier.weight(1.2f)) {
                 if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
                 else Text(
                     when (status.state) {
@@ -260,7 +361,7 @@ fun JobPanel(
                 )
             }
             OutlinedButton(
-                onClick = onStop, enabled = connected && !idle, modifier = Modifier.weight(0.8f),
+                onClick = onStop, enabled = connected && (!idle || repeating), modifier = Modifier.weight(0.8f),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) { Text("중지") }
         }

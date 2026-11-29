@@ -25,8 +25,11 @@ import com.nejestudio.model.Preset
 import com.nejestudio.model.RenderMode
 import com.nejestudio.model.TextSpec
 import com.nejestudio.model.WorkArea
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,7 +38,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -69,6 +78,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val carvingTime = MutableStateFlow(store.lastCarvingTime)
     val power = MutableStateFlow(store.lastPower)
     val activePresetId = MutableStateFlow<Long?>(null)
+
+    /** 반복 각인 횟수 */
+    val repeatCount = MutableStateFlow(store.repeatCount.coerceIn(1, REPEAT_MAX))
+    /** 반복 각인 진행 (현재 회차, 전체 횟수). 반복 각인 중이 아니면 null */
+    val passInfo = MutableStateFlow<Pair<Int, Int>?>(null)
+    /** 현재 캔버스를 1회 각인할 때의 작업량. 각인할 내용이 없으면 null */
+    private val jobStats = MutableStateFlow<JobStats?>(null)
+    private val timeFactor = MutableStateFlow(store.timeFactor)
+    /** 1회 각인 예상 시간 (초, 이미지 전송 포함). 각인할 내용이 없으면 null */
+    val estimatePassSec: StateFlow<Int?> = combine(jobStats, carvingTime, timeFactor) { s, t, f ->
+        s?.let { (carveSec(it, t) * f + it.uploadSec).roundToInt().coerceAtLeast(1) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val framing = MutableStateFlow(false)
     /** '위치 확인' 중 헤드가 도는 테두리 (작업 구역 px, [x, y, w, h]) */
@@ -118,6 +139,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch { items.collectLatest { delay(80); updatePreviews(it) } }
+        viewModelScope.launch {
+            combine(items, geometry) { a, b -> a to b }.collectLatest {
+                delay(300)
+                jobStats.value = composeJob()?.let { statsOf(it) }
+            }
+        }
     }
 
     val lastAddress: String? get() = store.lastAddress
@@ -234,18 +261,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 선택한 개체를 영점 모서리에 붙인다 (X=0, Y=0) */
     fun moveToOrigin(id: Long) = setUserRect(id, 0f, 0f, null, null, true)
 
-    /** 모든 개체를 하나의 묶음으로 보고, 묶음의 모서리를 영점에 맞춘다 (배치 간격은 유지) */
-    fun alignAllToOrigin() {
-        val list = items.value
-        if (list.isEmpty()) return
-        val g = geometry.value
-        val minX = list.minOf { it.x }; val maxX = list.maxOf { it.x + it.w }
-        val minY = list.minOf { it.y }; val maxY = list.maxOf { it.y + it.h }
-        val dx = if (g.area.origin.isLeft) -minX else g.widthPx - maxX
-        val dy = if (g.area.origin.isTop) -minY else g.heightPx - maxY
-        items.value = list.map { it.copy(x = it.x + dx, y = it.y + dy) }
-    }
-
     fun hitTest(px: Float, py: Float): Long? = items.value.lastOrNull { it.contains(px, py) }?.id
 
     /** 손가락 이동/핀치. pan은 작업구역 px, centroid는 작업구역 좌표 */
@@ -292,6 +307,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setCarvingTime(v: Int) { carvingTime.value = v; activePresetId.value = null; scheduleSettingPush() }
     fun setPower(v: Int) { power.value = v.coerceAtLeast(1); activePresetId.value = null; scheduleSettingPush() }
+
+    fun setRepeatCount(v: Int) {
+        repeatCount.value = v.coerceIn(1, REPEAT_MAX)
+        store.repeatCount = repeatCount.value
+    }
 
     fun applyPreset(p: Preset) {
         carvingTime.value = p.carvingTime
@@ -499,27 +519,108 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 각인 1회의 작업량 (예상 시간 계산용) */
+    private class JobStats(val dots: Int, val rows: Int, val width: Int, val uploadSec: Float)
+
+    private fun statsOf(job: Job2): JobStats {
+        var dots = 0
+        for (b in job.image.data) dots += Integer.bitCount(b.toInt() and 0xFF)
+        return JobStats(dots, job.image.height, job.image.width,
+            job.image.data.size.toFloat() / Protocol.UPLOAD_BYTES_PER_SEC)
+    }
+
+    /** 보정 전 각인 시간(초). 점마다 각인 시간만큼 머무르고, 줄마다 지그재그로 한 번씩 훑는다고 본다 */
+    private fun carveSec(s: JobStats, carvingMs: Int): Float =
+        (s.dots * (carvingMs + DOT_OVERHEAD_MS) + s.rows * (ROW_OVERHEAD_MS + s.width * MOVE_MS_PER_PX)) / 1000f
+
+    /** 실제 걸린 시간으로 예상 시간 보정 계수를 조금씩 맞춘다 */
+    private fun calibrate(estimatedSec: Float, actualSec: Float) {
+        if (estimatedSec <= 0f || actualSec < CALIBRATE_MIN_SEC) return
+        val ratio = (actualSec / estimatedSec).coerceIn(0.2f, 5f)
+        val f = (timeFactor.value * 0.5f + ratio * 0.5f).coerceIn(0.2f, 5f)
+        timeFactor.value = f
+        store.timeFactor = f
+    }
+
+    private class PassEnd(val completed: Boolean, val paused: Boolean)
+
+    /**
+     * 각인 1회가 끝나기를 기다린다. 완료 신호 → completed.
+     * 연결이 끊기거나, 각인 중이던 기기가 완료 신호 없이 대기 상태로 돌아가면(기기에서 중지 등) 중단으로 본다.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun awaitPassEnd(): PassEnd {
+        var seenCarving = false
+        var paused = false
+        val completed = merge(
+            ble.finished.map { true },
+            ble.connection.filter { it != NejeBle.Conn.CONNECTED }.map { false },
+            ble.status.map { it.state }.distinctUntilChanged().transformLatest { st ->
+                if (st == MachineState.CARVING || st == MachineState.PAUSED) {
+                    seenCarving = true
+                    if (st == MachineState.PAUSED) paused = true
+                } else if (seenCarving) {
+                    delay(3000)
+                    emit(false)
+                }
+            },
+        ).first()
+        return PassEnd(completed, paused)
+    }
+
+    private var engraveJob: Job? = null
+
     private fun engrave() {
         if (busy.value) return
+        // 이전 반복 작업이 기기 상태를 놓쳐 남아 있으면 정리하고 새로 시작한다
+        engraveJob?.cancel()
         busy.value = true
-        viewModelScope.launch {
+        engraveJob = viewModelScope.launch {
             try {
                 if (framing.value) stopFraming()
                 jogging.value = false
                 headPos.value = null
                 val job = composeJob()
                 if (job == null) { messages.emit("작업 구역 안에 각인할 내용이 없습니다"); return@launch }
-                pushSettings()
-                ble.uploadImage(job.image, job.x, job.y)
+                val total = repeatCount.value
+                val stats = statsOf(job)
+                for (pass in 1..total) {
+                    busy.value = true
+                    passInfo.value = if (total > 1) pass to total else null
+                    pushSettings()
+                    val estimated = carveSec(stats, carvingTime.value)
+                    // 업로드 중에 완료 신호를 놓치지 않도록 먼저 구독한다
+                    val end = async(start = CoroutineStart.UNDISPATCHED) { awaitPassEnd() }
+                    val ok = ble.uploadImage(job.image, job.x, job.y)
+                    busy.value = false
+                    if (!ok) { end.cancel(); return@launch }
+                    val t0 = SystemClock.elapsedRealtime()
+                    val r = end.await()
+                    if (!r.completed) {
+                        if (total > 1) messages.emit("반복 각인을 중단했습니다 ($pass/${total}회)")
+                        return@launch
+                    }
+                    if (!r.paused) calibrate(estimated, (SystemClock.elapsedRealtime() - t0) / 1000f)
+                    if (pass < total) {
+                        messages.emit("$pass/${total}회 완료 — 다음 회차를 시작합니다")
+                        delay(PASS_GAP_MS)
+                    } else {
+                        messages.emit(if (total > 1) "반복 각인 ${total}회가 모두 완료되었습니다" else "각인이 완료되었습니다")
+                    }
+                }
             } finally {
                 busy.value = false
+                passInfo.value = null
             }
         }
     }
 
     fun stop() {
         if (ble.connection.value != NejeBle.Conn.CONNECTED) return
+        val repeating = passInfo.value
+        engraveJob?.cancel()
         ble.sendAsync(Protocol.STOP)
+        if (repeating != null) messages.tryEmit("반복 각인을 중지했습니다 (${repeating.first}/${repeating.second}회)")
     }
 
     fun resetTilt() {
@@ -569,6 +670,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val AUTO_STOP_BASE_MS = 0f
         const val AUTO_STOP_MS_PER_MM = 0f
         const val AUTO_STOP_MAX_MS = 6000L
+
+        const val REPEAT_MAX = 20
+        /** 반복 각인 회차 사이 대기 (기기가 다음 이미지를 받을 준비 시간) */
+        const val PASS_GAP_MS = 1500L
+
+        // 예상 각인 시간 계산식의 초기값. 실제 각인이 끝날 때마다 보정 계수로 자동 조정된다.
+        const val DOT_OVERHEAD_MS = 0.5f
+        const val ROW_OVERHEAD_MS = 20f
+        const val MOVE_MS_PER_PX = 0.5f
+        /** 이보다 짧게 끝난 각인은 보정에 쓰지 않는다 (초) */
+        const val CALIBRATE_MIN_SEC = 10f
     }
 
     /** 헤드 위치를 작업 구역 좌표(px)로. 캔버스 표시용 */

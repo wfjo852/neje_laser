@@ -122,6 +122,9 @@ private fun AppContent(vm: MainViewModel, snackbar: SnackbarHostState) {
     val activePreset by vm.activePresetId.collectAsState()
     val carvingTime by vm.carvingTime.collectAsState()
     val power by vm.power.collectAsState()
+    val repeatCount by vm.repeatCount.collectAsState()
+    val passInfo by vm.passInfo.collectAsState()
+    val estimatePassSec by vm.estimatePassSec.collectAsState()
     val framing by vm.framing.collectAsState()
     val busy by vm.busy.collectAsState()
     val axis by vm.axis.collectAsState()
@@ -381,9 +384,10 @@ private fun AppContent(vm: MainViewModel, snackbar: SnackbarHostState) {
                                 onPower = vm::setPower,
                                 onApplyPreset = vm::applyPreset,
                                 onSavePreset = { showPresetSave = true },
-                                hasItems = items.isNotEmpty(),
-                                originLabel = geometry.area.origin.label,
-                                onAlignOrigin = vm::alignAllToOrigin,
+                                repeatCount = repeatCount,
+                                passInfo = passInfo,
+                                estimatePassSec = estimatePassSec,
+                                onRepeatCount = vm::setRepeatCount,
                                 onFraming = vm::toggleFraming,
                                 onStartPause = vm::startOrPause,
                                 onStop = vm::stop,

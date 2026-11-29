@@ -72,6 +72,8 @@ class NejeBle(context: Context, private val scope: CoroutineScope) {
     val setting = MutableStateFlow<DeviceSetting?>(null)
     val upload = MutableStateFlow<Upload>(Upload.Idle)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    /** 기기가 각인 완료를 알릴 때마다 발생 */
+    val finished = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
 
     val isAdapterEnabled: Boolean get() = adapter?.isEnabled == true
 
@@ -313,7 +315,7 @@ class NejeBle(context: Context, private val scope: CoroutineScope) {
             }
             DeviceEvent.Finished -> {
                 status.update { it.copy(state = MachineState.IDLE, progress = 100) }
-                messages.tryEmit("각인이 완료되었습니다")
+                finished.tryEmit(Unit)
             }
             is DeviceEvent.Tilt -> status.update { it.copy(tilt = e.active) }
             is DeviceEvent.Homing -> status.update { it.copy(homing = e.active) }

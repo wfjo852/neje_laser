@@ -1,8 +1,19 @@
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// 빌드할 때마다 날짜·시간으로 버전을 올린다 (디버그/릴리스 공통, 한국 시간 기준)
+val buildTime: LocalDateTime = LocalDateTime.now(ZoneId.of("Asia/Seoul"))
+// versionCode 한도(2,100,000,000) 때문에 yyMMddHHmm 그대로는 못 쓰고, 2024-01-01부터 흐른 분 수를 쓴다
+val buildVersionCode = ChronoUnit.MINUTES.between(LocalDateTime.of(2024, 1, 1, 0, 0), buildTime).toInt()
+val buildVersionName: String = buildTime.format(DateTimeFormatter.ofPattern("yyyy.MM.dd.HHmm"))
 
 android {
     namespace = "com.nejestudio"
@@ -12,8 +23,8 @@ android {
         applicationId = "com.nejestudio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = buildVersionCode
+        versionName = buildVersionName
     }
 
     buildTypes {
@@ -31,6 +42,15 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+
+    // APK 파일명에 버전 표시: NejeStudio-2026.11.29.1405-debug.apk
+    applicationVariants.all {
+        val variant = this
+        outputs.all {
+            (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName =
+                "NejeStudio-${variant.versionName}-${variant.buildType.name}.apk"
+        }
     }
 }
 
